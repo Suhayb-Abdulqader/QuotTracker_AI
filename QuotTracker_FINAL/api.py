@@ -1,8 +1,10 @@
 """QuotTracker FastAPI application."""
 
 import io
+import json
 import logging
 import os
+import re
 import secrets
 import tempfile
 from contextlib import asynccontextmanager
@@ -41,13 +43,27 @@ MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_REQUEST_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024
 ALLOWED_UPLOAD_TYPES = {".xlsx", ".xls", ".csv", ".pdf"}
 ALLOWED_HOSTS_SETTING = os.getenv("ALLOWED_HOSTS", "")
-ALLOWED_HOSTS = [
+DEFAULT_ALLOWED_HOSTS = ["localhost", "127.0.0.1", "testserver"]
+EXAMPLE_ALLOWED_HOSTS = {
+    "quottracker.example.com",
+    "example.com",
+    "*.example.com",
+    "replace-with-a-public-hostname",
+}
+configured_hosts = [
     host.strip()
-    for host in (
-        ALLOWED_HOSTS_SETTING or "localhost,127.0.0.1,testserver"
-    ).split(",")
+    for host in ALLOWED_HOSTS_SETTING.split(",")
     if host.strip()
 ]
+if auth.APP_ENV != "production" and configured_hosts:
+    configured_hosts = [
+        host for host in configured_hosts
+        if host.lower() not in EXAMPLE_ALLOWED_HOSTS
+        and not host.lower().startswith("replace-with-")
+    ]
+ALLOWED_HOSTS = configured_hosts or (
+    DEFAULT_ALLOWED_HOSTS if auth.APP_ENV != "production" else []
+)
 if auth.APP_ENV == "production" and (
     not ALLOWED_HOSTS_SETTING.strip()
     or not ALLOWED_HOSTS
@@ -148,6 +164,14 @@ class RequestStatusUpdate(BaseModel):
     status: Literal["Pending", "Approved", "Missing"]
 
 
+class RequestDetailsUpdate(BaseModel):
+    request_no: str = Field(min_length=1, max_length=128)
+    vendor: str | None = Field(default=None, max_length=256)
+    vendor_po: str | None = Field(default=None, max_length=200)
+    amount: float | None = Field(default=None, ge=0)
+    category: str | None = Field(default=None, max_length=256)
+
+
 @app.get("/", response_class=HTMLResponse)
 def serve_frontend(request: Request):
     nonce = secrets.token_urlsafe(18)
@@ -229,22 +253,166 @@ def stats():
 
 
 @app.get("/api/activity", dependencies=[authenticated()])
-def activity():
+def activity(month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$")):
     today = date.today()
-    first_day = today - timedelta(days=6)
+    if month is None:
+        year, month_number = today.year, today.month
+    else:
+        if not re.fullmatch(r"\d{4}-\d{2}", month):
+            raise HTTPException(status_code=422, detail="Month must use YYYY-MM format.")
+        year, month_number = map(int, month.split("-"))
+        if year < 1 or month_number < 1 or month_number > 12:
+            raise HTTPException(status_code=422, detail="Month must be a valid calendar month.")
+
+    first_day = date(year, month_number, 1)
+    if first_day.month == 12:
+        next_month = date(first_day.year + 1, 1, 1)
+    else:
+        next_month = date(first_day.year, first_day.month + 1, 1)
+    day_count = (next_month - first_day).days
+    month_days = [
+        first_day + timedelta(days=offset)
+        for offset in range(day_count)
+    ]
     conn = db.get_db()
     try:
-        counts = db.get_activity_counts(conn, first_day.isoformat())
+        counts = db.get_activity_counts(
+            conn,
+            f"{first_day.isoformat()}T00:00:00",
+            f"{next_month.isoformat()}T00:00:00",
+        )
+        events = db.get_activity_events(
+            conn,
+            f"{first_day.isoformat()}T00:00:00",
+            f"{next_month.isoformat()}T00:00:00",
+        )
     finally:
         conn.close()
+
+    events_by_day: dict[str, list[dict]] = {}
+    field_labels = {
+        "door_name": "Request",
+        "door name": "Request",
+        "request_no": "Request number",
+        "quotation_no": "Quotation number",
+        "quotation no": "Quotation number",
+        "vendor_po": "Vendor PO",
+        "vendor po": "Vendor PO",
+        "brand": "Vendor",
+        "vendor": "Vendor",
+        "amount": "Amount",
+        "amount_sar": "Amount (SAR)",
+        "amount_usd": "Amount (USD)",
+        "category": "Category",
+        "status": "Status",
+        "element": "Element",
+        "request_date": "Request date",
+        "installation_date": "Installation date",
+        "sharepoint_folder": "SharePoint folder",
+    }
+
+    def field_label(key: str) -> str:
+        return field_labels.get(key.casefold(), key.replace("_", " ").capitalize())
+
+    def display_value(value) -> str:
+        if value is None or value == "":
+            return "(empty)"
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+
+    for event in events:
+        try:
+            values = json.loads(event["new_values"] or "{}")
+        except (TypeError, ValueError):
+            values = {}
+        if not isinstance(values, (dict, list)):
+            values = {}
+        try:
+            old_values = json.loads(event["old_values"] or "{}")
+        except (TypeError, ValueError):
+            old_values = {}
+        if not isinstance(old_values, dict):
+            old_values = {}
+        table_name = event["table_name"]
+        action = event["action"]
+        changes = []
+        if action == "INSERT":
+            description = (
+                "Added quotation details"
+                if table_name == "quote_items"
+                else "Added request"
+            )
+            if isinstance(values, list):
+                for item_index, item in enumerate(values, start=1):
+                    if not isinstance(item, dict):
+                        continue
+                    for key, value in item.items():
+                        if value is not None and value != "":
+                            changes.append({
+                                "field": f"Line item {item_index} · {field_label(key)}",
+                                "old_value": None,
+                                "new_value": display_value(value),
+                            })
+            else:
+                for key, value in values.items():
+                    if key not in {"Request No", "request_no"} and value not in (None, ""):
+                        changes.append({
+                            "field": field_label(key),
+                            "old_value": None,
+                            "new_value": display_value(value),
+                        })
+        else:
+            description = "Updated request"
+            for key, new_value in (values.items() if isinstance(values, dict) else []):
+                if key == "updated_at":
+                    continue
+                old_value = old_values.get(key)
+                if key not in old_values:
+                    old_key = next(
+                        (
+                            candidate
+                            for candidate in old_values
+                            if field_label(candidate) == field_label(key)
+                        ),
+                        None,
+                    )
+                    if old_key is not None:
+                        old_value = old_values[old_key]
+                if old_value != new_value:
+                    changes.append({
+                        "field": field_label(key),
+                        "old_value": display_value(old_value),
+                        "new_value": display_value(new_value),
+                    })
+        title = event["request_no"] or "Untitled request"
+        if isinstance(values, dict):
+            title = (
+                values.get("Door Name")
+                or values.get("door_name")
+                or values.get("element")
+                or title
+            )
+        elif isinstance(values, list) and values and isinstance(values[0], dict):
+            title = values[0].get("element") or title
+        events_by_day.setdefault(event["created_at"][:10], []).append({
+            "request_no": event["request_no"],
+            "title": str(title),
+            "description": description,
+            "source": _display_source(event["source"] or "sync"),
+            "time": event["created_at"][11:16],
+            "action": action,
+            "changes": changes,
+        })
+
     return [
         {
-            "day": (first_day + timedelta(days=offset)).strftime("%a"),
-            "count": counts.get(
-                (first_day + timedelta(days=offset)).isoformat(), 0
-            ),
+            "date": current_day.isoformat(),
+            "day": current_day.strftime("%a"),
+            "count": counts.get(current_day.isoformat(), 0),
+            "events": events_by_day.get(current_day.isoformat(), []),
         }
-        for offset in range(7)
+        for current_day in month_days
     ]
 
 
@@ -363,6 +531,47 @@ def update_request_status(body: RequestStatusUpdate):
         conn.close()
 
 
+@app.patch(
+    "/api/request",
+    dependencies=[authenticated(), csrf_protected()],
+)
+def update_request_details(body: RequestDetailsUpdate):
+    updates = body.model_dump(exclude={"request_no"}, exclude_unset=True)
+    if not updates:
+        raise HTTPException(
+            status_code=422,
+            detail="Provide a vendor name, amount, or both.",
+        )
+    if "vendor" in updates:
+        updates["Brand"] = (updates.pop("vendor") or "").strip() or None
+    if "vendor_po" in updates:
+        updates["Vendor PO"] = (updates.pop("vendor_po") or "").strip() or None
+    if "amount" in updates:
+        updates["Amount"] = updates.pop("amount")
+    if "category" in updates:
+        updates["Category"] = (updates.pop("category") or "").strip() or None
+
+    conn = db.get_db()
+    try:
+        if not db.get_tracker_row(conn, body.request_no):
+            raise HTTPException(status_code=404, detail="Tracker record not found.")
+        db.update_tracker_row(conn, body.request_no, updates, source="manual")
+        conn.commit()
+        row = db.get_tracker_row(conn, body.request_no)
+        return {
+            "request_no": body.request_no,
+            "vendor": row["brand"],
+            "vendor_po": row["vendor_po"],
+            "amount": row["amount"],
+            "category": row["category"],
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def _format_updated(raw: str) -> str:
     try:
         stamp = datetime.fromisoformat(raw[:19])
@@ -471,6 +680,7 @@ async def upload_file(file: UploadFile = File(...)):
                 "Quotation No": request_row["quotation_no"],
                 "Vendor PO": request_row["vendor_po"],
                 "Brand": request_row["brand"],
+                "Category": extracted.get("category"),
                 "Request Date": request_row["request_date"],
                 "Installation Date": request_row["installation_date"],
                 "Amount": extracted.get("amount"),
@@ -575,6 +785,16 @@ def export():
         "Request No", "Door Name", "Element", "Amount USD", "Amount SAR",
         "Category", "Brand",
     ])
+    for column, width in {
+        "A": 18,
+        "B": 32,
+        "C": 30,
+        "D": 18,
+        "E": 20,
+        "F": 20,
+        "G": 24,
+    }.items():
+        sheet.column_dimensions[column].width = width
     for row in rows:
         quote_items = items_by_request.get(row["request_no"]) or [{
             "element": None,
@@ -594,7 +814,7 @@ def export():
                 item.get("element"),
                 item.get("amount_usd"),
                 item.get("amount_sar"),
-                item.get("category"),
+                item.get("category") or row.get("category"),
                 item.get("brand") or row.get("brand"),
             ]
             sheet.append([_safe_spreadsheet_value(value) for value in values])

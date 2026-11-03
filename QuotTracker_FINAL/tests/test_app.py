@@ -114,6 +114,148 @@ class QuotTrackerAppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
 
+    def test_activity_returns_every_date_in_the_current_month(self):
+        self.sign_in()
+        response = self.client.get("/api/activity")
+        self.assertEqual(response.status_code, 200)
+
+        items = response.json()
+        today = api.date.today()
+        expected_first = today.replace(day=1)
+        if expected_first.month == 12:
+            next_month = api.date(expected_first.year + 1, 1, 1)
+        else:
+            next_month = api.date(expected_first.year, expected_first.month + 1, 1)
+        expected_days = (next_month - expected_first).days
+
+        self.assertEqual(len(items), expected_days)
+        self.assertEqual(items[0]["date"], expected_first.isoformat())
+        self.assertEqual(items[-1]["date"], (next_month - api.timedelta(days=1)).isoformat())
+        self.assertEqual(items[0]["day"], expected_first.strftime("%a"))
+        self.assertTrue(all(isinstance(item["count"], int) for item in items))
+
+    def test_activity_can_browse_previous_month_and_lists_added_records_by_day(self):
+        self.sign_in()
+        today = api.date.today()
+        this_month = today.replace(day=1)
+        previous_month = (
+            api.date(this_month.year - 1, 12, 1)
+            if this_month.month == 1
+            else api.date(this_month.year, this_month.month - 1, 1)
+        )
+        conn = db.get_db()
+        try:
+            conn.execute(
+                """INSERT INTO audit_log
+                    (request_no, action, table_name, new_values, source, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    "PREV-1",
+                    "INSERT",
+                    "tracker",
+                    json.dumps({"Door Name": "Previous month request"}),
+                    "sheet",
+                    f"{previous_month.isoformat()}T12:30:00",
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        response = self.client.get(
+            "/api/activity", params={"month": previous_month.strftime("%Y-%m")}
+        )
+        self.assertEqual(response.status_code, 200)
+        items = response.json()
+        event_day = items[0]
+        self.assertEqual(event_day["date"], previous_month.isoformat())
+        self.assertEqual(event_day["count"], 1)
+        self.assertEqual(
+            event_day["events"],
+            [{
+                "request_no": "PREV-1",
+                "title": "Previous month request",
+                "description": "Added request",
+                "source": "Sheet",
+                "time": "12:30",
+                "action": "INSERT",
+                "changes": [{
+                    "field": "Request",
+                    "old_value": None,
+                    "new_value": "Previous month request",
+                }],
+            }],
+        )
+
+    def test_activity_lists_the_before_and_after_values_for_updates(self):
+        self.sign_in()
+        today = api.date.today()
+        old_values = {
+            "brand": "Old vendor",
+            "amount": 100,
+            "category": "Lighting",
+        }
+        new_values = {
+            "Brand": "New vendor",
+            "Amount": 250.5,
+            "Category": "Production",
+        }
+        conn = db.get_db()
+        try:
+            conn.execute(
+                """INSERT INTO audit_log
+                    (request_no, action, table_name, old_values, new_values,
+                     source, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    "REQ-CHANGED",
+                    "UPDATE",
+                    "tracker",
+                    json.dumps(old_values),
+                    json.dumps(new_values),
+                    "manual",
+                    f"{today.isoformat()}T10:15:00",
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        response = self.client.get(
+            "/api/activity", params={"month": today.strftime("%Y-%m")}
+        )
+        self.assertEqual(response.status_code, 200)
+        current_day = next(
+            item for item in response.json() if item["date"] == today.isoformat()
+        )
+        self.assertEqual(
+            current_day["events"][0]["changes"],
+            [
+                {
+                    "field": "Vendor",
+                    "old_value": "Old vendor",
+                    "new_value": "New vendor",
+                },
+                {
+                    "field": "Amount",
+                    "old_value": "100",
+                    "new_value": "250.5",
+                },
+                {
+                    "field": "Category",
+                    "old_value": "Lighting",
+                    "new_value": "Production",
+                },
+            ],
+        )
+
+    def test_activity_rejects_invalid_month(self):
+        self.sign_in()
+        for month in ("2026-00", "2026-13", "0000-01", "not-a-month"):
+            with self.subTest(month=month):
+                response = self.client.get("/api/activity", params={"month": month})
+                self.assertEqual(response.status_code, 422)
+
     def test_setup_creates_schema_without_seed_records(self):
         setup_db.run()
         conn = db.get_db()
@@ -138,9 +280,9 @@ class QuotTrackerAppTests(unittest.TestCase):
 
         sheet = Path(self.temp.name) / "requests.csv"
         sheet.write_text(
-            "Request No,Door Name,Vendor PO,Brand,Amount\n"
-            "REQ-1,Existing,PO-1,Vendor One,0\n"
-            " REQ-2 ,New request,PO-2,Vendor Two,125.50\n",
+            "Request No,Door Name,Vendor PO,Brand,Amount,Category\n"
+            "REQ-1,Existing,PO-1,Vendor One,0,Lighting\n"
+            " REQ-2 ,New request,PO-2,Vendor Two,125.50,Production\n",
             encoding="utf-8",
         )
         result = sync.run_sync(str(sheet))
@@ -152,6 +294,8 @@ class QuotTrackerAppTests(unittest.TestCase):
             existing = db.get_tracker_row(conn, "REQ-1")
             self.assertEqual(existing["vendor_po"], "PO-1")
             self.assertEqual(existing["amount"], 0)
+            self.assertEqual(existing["category"], "Lighting")
+            self.assertEqual(db.get_tracker_row(conn, "REQ-2")["category"], "Production")
             self.assertIsNotNone(db.get_tracker_row(conn, "REQ-2"))
         finally:
             conn.close()
@@ -219,6 +363,90 @@ class QuotTrackerAppTests(unittest.TestCase):
             json={"request_no": "NOT-FOUND", "status": "Missing"},
         )
         self.assertEqual(missing.status_code, 404)
+
+    def test_request_details_can_be_edited_and_are_audited(self):
+        csrf_token = self.sign_in()
+        conn = db.get_db()
+        try:
+            db.insert_tracker_row(
+                conn,
+                {
+                    "Request No": "REQ-EDIT",
+                    "Door Name": "Editable request",
+                    "Brand": "Old Vendor",
+                    "Amount": 100,
+                },
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        response = self.client.patch(
+            "/api/request",
+            headers={"X-CSRF-Token": csrf_token},
+            json={
+                "request_no": "REQ-EDIT",
+                "vendor": "New Vendor",
+                "vendor_po": "PO-EDIT-123",
+                "category": "Lighting",
+                "amount": 250.5,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {
+                "request_no": "REQ-EDIT",
+                "vendor": "New Vendor",
+                "vendor_po": "PO-EDIT-123",
+                "amount": 250.5,
+                "category": "Lighting",
+            },
+        )
+
+        conn = db.get_db()
+        try:
+            record = db.get_tracker_row(conn, "REQ-EDIT")
+            self.assertEqual(record["brand"], "New Vendor")
+            self.assertEqual(record["vendor_po"], "PO-EDIT-123")
+            self.assertEqual(record["amount"], 250.5)
+            self.assertEqual(record["category"], "Lighting")
+            audit = db.get_audit_log(conn, request_no="REQ-EDIT")
+            self.assertEqual(audit[0]["source"], "manual")
+            logged_values = json.loads(audit[0]["new_values"])
+            self.assertEqual(logged_values["Brand"], "New Vendor")
+            self.assertEqual(logged_values["Vendor PO"], "PO-EDIT-123")
+            self.assertEqual(logged_values["Amount"], 250.5)
+            self.assertEqual(logged_values["Category"], "Lighting")
+        finally:
+            conn.close()
+
+    def test_request_details_edit_requires_auth_and_valid_input(self):
+        self.assertEqual(
+            self.client.patch(
+                "/api/request",
+                json={"request_no": "REQ-EDIT", "vendor": "Vendor"},
+            ).status_code,
+            401,
+        )
+        csrf_token = self.sign_in()
+        headers = {"X-CSRF-Token": csrf_token}
+        self.assertEqual(
+            self.client.patch(
+                "/api/request",
+                headers=headers,
+                json={"request_no": "REQ-EDIT", "amount": -1},
+            ).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.patch(
+                "/api/request",
+                headers=headers,
+                json={"request_no": "NOT-FOUND", "amount": 100},
+            ).status_code,
+            404,
+        )
 
     def test_request_list_marks_status_editability(self):
         self.sign_in()
@@ -330,6 +558,8 @@ class QuotTrackerAppTests(unittest.TestCase):
         )
         self.assertEqual(sheet["D2"].number_format, "$#,##0.00")
         self.assertEqual(sheet["E2"].number_format, '"SAR" #,##0.00')
+        self.assertGreaterEqual(sheet.column_dimensions["D"].width, 18)
+        self.assertGreaterEqual(sheet.column_dimensions["E"].width, 20)
         workbook.close()
 
     def test_legacy_local_path_sync_endpoint_is_not_available(self):

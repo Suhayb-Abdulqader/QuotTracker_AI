@@ -46,10 +46,16 @@ def init_db():
         installation_date TEXT,
         amount            REAL,
         status            TEXT,
+        category          TEXT,
         sharepoint_folder TEXT,
         synced_at         TEXT,
         created_at        TEXT,
         updated_at        TEXT)""")
+    tracker_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(tracker)").fetchall()
+    }
+    if "category" not in tracker_columns:
+        conn.execute("ALTER TABLE tracker ADD COLUMN category TEXT")
     conn.execute("""CREATE TABLE IF NOT EXISTS quote_items (
         id            INTEGER PRIMARY KEY AUTOINCREMENT,
         request_no    TEXT NOT NULL,
@@ -136,8 +142,8 @@ def insert_tracker_row(conn, row: dict, source: str = "sync"):
         INSERT OR IGNORE INTO tracker
             (request_no, door_name, quotation_no, vendor_po, brand,
              request_date, installation_date, amount, status,
-             sharepoint_folder, synced_at, created_at, updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+             category, sharepoint_folder, synced_at, created_at, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     """, (rno,
           row.get("Door Name")         or row.get("door_name"),
           row.get("Quotation No")      or row.get("quotation_no"),
@@ -147,6 +153,7 @@ def insert_tracker_row(conn, row: dict, source: str = "sync"):
           row.get("Installation Date") or row.get("installation_date"),
           row.get("Amount") if row.get("Amount") is not None else row.get("amount"),
           row.get("Status")            or row.get("status") or "Pending",
+          row.get("Category")          or row.get("category"),
           row.get("SharePoint Folder") or row.get("sharepoint_folder"),
           now, now, now))
     if cursor.rowcount:
@@ -162,6 +169,7 @@ def update_tracker_row(conn, request_no: str, updates: dict, source: str = "sync
         "Vendor PO": "vendor_po", "Brand": "brand",
         "Request Date": "request_date", "Installation Date": "installation_date",
         "Amount": "amount", "Status": "status",
+        "Category": "category",
         "SharePoint Folder": "sharepoint_folder",
     }
     db_updates = {col_map.get(k, k): v for k, v in updates.items()
@@ -261,10 +269,22 @@ def count_audit_actions_since(conn, since: str, actions: tuple[str, ...]) -> int
     return int(row[0])
 
 
-def get_activity_counts(conn, day_start: str) -> dict[str, int]:
+def get_activity_counts(conn, day_start: str, day_end: str) -> dict[str, int]:
     rows = conn.execute(
         "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS count "
-        "FROM audit_log WHERE created_at >= ? GROUP BY substr(created_at, 1, 10)",
-        (day_start,),
+        "FROM audit_log WHERE created_at >= ? AND created_at < ? "
+        "GROUP BY substr(created_at, 1, 10)",
+        (day_start, day_end),
     ).fetchall()
     return {row["day"]: int(row["count"]) for row in rows}
+
+
+def get_activity_events(conn, start: str, end: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT request_no, action, table_name, source, created_at, "
+        "old_values, new_values "
+        "FROM audit_log WHERE created_at >= ? AND created_at < ? "
+        "ORDER BY created_at DESC, id DESC",
+        (start, end),
+    ).fetchall()
+    return [dict(row) for row in rows]

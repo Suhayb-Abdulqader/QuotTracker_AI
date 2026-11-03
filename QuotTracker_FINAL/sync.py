@@ -16,6 +16,7 @@ COLUMN_MAP = {
     "Installation Date": "installation_date",
     "Amount":            "amount",
     "Status":            "status",
+    "Category":          "category",
     "SharePoint Folder": "sharepoint_folder",
 }
 MAX_SHEET_ROWS = 50_000
@@ -28,6 +29,7 @@ MAX_FIELD_LENGTHS = {
     "Request Date": 40,
     "Installation Date": 40,
     "Status": 80,
+    "Category": 256,
     "SharePoint Folder": 500,
 }
 

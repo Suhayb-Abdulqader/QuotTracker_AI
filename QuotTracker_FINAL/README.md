@@ -15,6 +15,11 @@ Required:
 - `ADMIN_USERNAME`: the shared administrator login.
 - `ADMIN_PASSWORD`: a unique password of at least 14 characters.
 - `SESSION_SECRET`: a cryptographically random value of at least 32 characters.
+- `ADDITIONAL_ACCOUNTS`: optional JSON object mapping additional usernames to passwords,
+  for example `{"member1":"A-Unique-Password-123"}`. Additional accounts receive the
+  same application features, but each account sees only its own records. Existing
+  records are assigned to `ADMIN_USERNAME` the first time the account-isolation schema
+  is initialized; new additional accounts start with an empty workspace.
 - `APP_ENV=production` and `COOKIE_SECURE=true` for a public HTTPS deployment.
 - `ALLOWED_HOSTS`: comma-separated exact public hostnames; do not use `*`.
 

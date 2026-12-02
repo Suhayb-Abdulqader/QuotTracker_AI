@@ -124,7 +124,7 @@ def load_sheet(path: str) -> list[dict]:
     return rows
 
 
-def run_sync(path: str) -> dict:
+def run_sync(path: str, owner: str = db.DEFAULT_OWNER) -> dict:
     """
     Compare sheet rows against tracker.
     Returns {"inserted": N, "updated": N, "skipped": N}
@@ -187,7 +187,7 @@ def run_sync(path: str) -> dict:
 
     conn = db.get_db()
     try:
-        tracker_rows = db.get_all_tracker(conn)
+        tracker_rows = db.get_all_tracker(conn, owner)
         tracker_map  = {str(r["request_no"]): r for r in tracker_rows}
 
         to_insert = []
@@ -221,8 +221,8 @@ def run_sync(path: str) -> dict:
             db_row = {COLUMN_MAP.get(k, k): v for k, v in row.items() if k in COLUMN_MAP}
             db_row["request_date"]      = _fmt_date(db_row.get("request_date"))
             db_row["installation_date"] = _fmt_date(db_row.get("installation_date"))
-            db.upsert_request(conn, db_row, source="sync")
-            if not db.insert_tracker_row(conn, row, source="sync"):
+            db.upsert_request(conn, db_row, source="sync", owner=owner)
+            if not db.insert_tracker_row(conn, row, source="sync", owner=owner):
                 raise ValueError(
                     f"Request {row.get('Request No')} was added concurrently. "
                     "Retry the upload."
@@ -230,7 +230,7 @@ def run_sync(path: str) -> dict:
 
         # Fill in incomplete rows
         for req_no, proposal in to_update:
-            db.update_tracker_row(conn, req_no, proposal, source="sync")
+            db.update_tracker_row(conn, req_no, proposal, source="sync", owner=owner)
 
         conn.commit()
 

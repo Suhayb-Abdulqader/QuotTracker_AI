@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>QuotTracker AI</title>
+<link rel="icon" type="image/svg+xml" href="/static/quottracker-logo.svg">
 <style>
 :root {
   --bg: #09111d;
@@ -47,6 +48,7 @@ a{color:inherit;text-decoration:none}
 #authOverlay{position:fixed;inset:0;z-index:500;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(5,10,18,.72);backdrop-filter:blur(10px)}
 #authOverlay[hidden]{display:none}
 .auth-card{width:100%;max-width:380px;padding:30px;background:linear-gradient(180deg, rgba(17,26,39,.96), rgba(13,20,29,.96));border:1px solid var(--panel-border);border-radius:18px;box-shadow:var(--shadow)}
+.auth-logo{display:block;width:52px;height:52px;margin-bottom:18px}
 .auth-card h1{font-size:22px;margin-bottom:8px;color:var(--text-strong)}
 .auth-card p{font-size:13px;color:var(--muted);line-height:1.5;margin-bottom:20px}
 .auth-card label{display:block;font-size:12px;font-weight:600;margin:14px 0 6px;color:var(--text-soft)}
@@ -59,7 +61,7 @@ body.auth-locked #sidebar,body.auth-locked #main{filter:blur(2px);pointer-events
 #main{margin-left:238px;flex:1;display:flex;flex-direction:column;min-height:100vh}
 
 .logo{display:flex;align-items:center;gap:12px;padding:0 8px;margin-bottom:40px}
-.logo-icon{width:36px;height:36px;background:linear-gradient(135deg, var(--accent), #ffb08e);border-radius:12px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:17px;box-shadow:0 8px 20px rgba(255,125,92,.35);flex-shrink:0}
+.logo-icon{display:block;width:40px;height:40px;flex-shrink:0}
 .logo-name{font-size:15px;font-weight:700;letter-spacing:-.02em;color:var(--text-strong)}
 .logo-sub{font-size:11px;color:var(--muted);margin-top:1px}
 .nav-item{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;font-size:12px;font-weight:600;color:var(--muted);background:none;border:none;width:100%;text-align:left;margin-bottom:2px;transition:background .12s,color .12s}
@@ -269,8 +271,9 @@ tbody tr:hover{background:rgba(255,255,255,.02)}
 
 <div id="authOverlay" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
   <form class="auth-card" id="loginForm">
+    <img class="auth-logo" src="/static/quottracker-logo.svg" alt="">
     <h1 id="loginTitle">Sign in to QuotTracker</h1>
-    <p>Use the administrator credentials configured for this deployment.</p>
+    <p>Sign in with your QuotTracker account.</p>
     <label for="loginUsername">Username</label>
     <input id="loginUsername" name="username" autocomplete="username" required maxlength="128">
     <label for="loginPassword">Password</label>
@@ -283,7 +286,7 @@ tbody tr:hover{background:rgba(255,255,255,.02)}
 <!-- SIDEBAR -->
 <aside id="sidebar">
   <div class="logo">
-    <div class="logo-icon"><i class="ti ti-sparkles"></i></div>
+    <img class="logo-icon" src="/static/quottracker-logo.svg" alt="">
     <div><div class="logo-name">QuotTracker</div><div class="logo-sub">Quotation tracker</div></div>
   </div>
   <nav>

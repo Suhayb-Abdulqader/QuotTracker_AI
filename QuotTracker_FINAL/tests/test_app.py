@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -85,6 +86,142 @@ class QuotTrackerAppTests(unittest.TestCase):
         )
         self.assertEqual(self.client.get("/api/stats").status_code, 401)
 
+    def test_accounts_have_isolated_data_and_can_reuse_request_numbers(self):
+        with patch.dict(
+            auth.ADDITIONAL_ACCOUNTS,
+            {"test-member": "a-strong-member-password"},
+        ):
+            admin_login = self.client.post(
+                "/api/auth/login",
+                json={
+                    "username": "test-admin",
+                    "password": "a-strong-test-password",
+                },
+            )
+            self.assertEqual(admin_login.status_code, 200)
+            admin_csrf = admin_login.json()["csrf_token"]
+            conn = db.get_db()
+            try:
+                db.insert_tracker_row(
+                    conn,
+                    {"Request No": "SHARED-NO", "Door Name": "Admin record"},
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            member_login = self.client.post(
+                "/api/auth/login",
+                json={
+                    "username": "test-member",
+                    "password": "a-strong-member-password",
+                },
+            )
+            self.assertEqual(member_login.status_code, 200)
+            self.assertEqual(self.client.get("/api/requests").json()["total"], 0)
+            self.assertEqual(
+                self.client.patch(
+                    "/api/request-status",
+                    headers={"X-CSRF-Token": member_login.json()["csrf_token"]},
+                    json={"request_no": "SHARED-NO", "status": "Approved"},
+                ).status_code,
+                404,
+            )
+
+            conn = db.get_db()
+            try:
+                db.insert_tracker_row(
+                    conn,
+                    {"Request No": "SHARED-NO", "Door Name": "Member record"},
+                    owner="test-member",
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            member_rows = self.client.get("/api/requests").json()["items"]
+            self.assertEqual(len(member_rows), 1)
+            self.assertEqual(member_rows[0]["door_name"], "Member record")
+
+            self.client.post(
+                "/api/auth/login",
+                json={
+                    "username": "test-admin",
+                    "password": "a-strong-test-password",
+                },
+            )
+            admin_rows = self.client.get("/api/requests").json()["items"]
+            self.assertEqual(len(admin_rows), 1)
+            self.assertEqual(admin_rows[0]["door_name"], "Admin record")
+            self.assertTrue(admin_csrf)
+
+    def test_legacy_database_migrates_existing_records_to_admin(self):
+        legacy_path = Path(self.temp.name) / "legacy.db"
+        legacy_conn = sqlite3.connect(legacy_path)
+        try:
+            conn = legacy_conn
+            conn.executescript("""
+                CREATE TABLE requests (
+                    request_no TEXT PRIMARY KEY, door_name TEXT, quotation_no TEXT,
+                    vendor_po TEXT, brand TEXT, request_date TEXT,
+                    installation_date TEXT, source TEXT, created_at TEXT,
+                    updated_at TEXT
+                );
+                CREATE TABLE tracker (
+                    request_no TEXT PRIMARY KEY, door_name TEXT, quotation_no TEXT,
+                    vendor_po TEXT, brand TEXT, request_date TEXT,
+                    installation_date TEXT, amount REAL, status TEXT,
+                    category TEXT, sharepoint_folder TEXT, synced_at TEXT,
+                    created_at TEXT, updated_at TEXT
+                );
+                CREATE TABLE quote_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, request_no TEXT NOT NULL,
+                    element TEXT, category TEXT, brand TEXT, amount_sar REAL,
+                    amount_usd REAL, created_at TEXT NOT NULL
+                );
+                CREATE TABLE audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, request_no TEXT,
+                    action TEXT, table_name TEXT, old_values TEXT, new_values TEXT,
+                    source TEXT, confirmed_by TEXT, created_at TEXT
+                );
+                INSERT INTO requests (request_no, door_name)
+                    VALUES ('LEGACY-1', 'Existing request');
+                INSERT INTO tracker (request_no, door_name, amount)
+                    VALUES ('LEGACY-1', 'Existing tracker', 42);
+                INSERT INTO quote_items (request_no, element, created_at)
+                    VALUES ('LEGACY-1', 'Existing item', '2026-01-01T00:00:00');
+                INSERT INTO audit_log
+                    (request_no, action, table_name, source, confirmed_by, created_at)
+                    VALUES ('LEGACY-1', 'INSERT', 'tracker', 'sheet', 'user',
+                            '2026-01-01T00:00:00');
+            """)
+        finally:
+            legacy_conn.close()
+
+        original_db_file = db.DB_FILE
+        db.DB_FILE = str(legacy_path)
+        try:
+            db.init_db()
+            conn = db.get_db()
+            try:
+                self.assertEqual(
+                    db.get_all_requests(conn)[0]["door_name"], "Existing request"
+                )
+                self.assertEqual(
+                    db.get_all_tracker(conn)[0]["amount"], 42
+                )
+                self.assertEqual(
+                    db.get_quote_items_by_request(conn)["LEGACY-1"][0]["element"],
+                    "Existing item",
+                )
+                self.assertEqual(
+                    db.get_audit_log(conn)[0]["owner"], "test-admin"
+                )
+                self.assertEqual(db.get_all_tracker(conn, "test-member"), [])
+            finally:
+                conn.close()
+        finally:
+            db.DB_FILE = original_db_file
+
     def test_cross_origin_mutation_is_rejected(self):
         csrf_token = self.sign_in()
         response = self.client.post(
@@ -147,9 +284,11 @@ class QuotTrackerAppTests(unittest.TestCase):
         try:
             conn.execute(
                 """INSERT INTO audit_log
-                    (request_no, action, table_name, new_values, source, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)""",
+                    (owner, request_no, action, table_name, new_values, source,
+                     created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (
+                    "test-admin",
                     "PREV-1",
                     "INSERT",
                     "tracker",
@@ -204,10 +343,11 @@ class QuotTrackerAppTests(unittest.TestCase):
         try:
             conn.execute(
                 """INSERT INTO audit_log
-                    (request_no, action, table_name, old_values, new_values,
+                    (owner, request_no, action, table_name, old_values, new_values,
                      source, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
+                    "test-admin",
                     "REQ-CHANGED",
                     "UPDATE",
                     "tracker",

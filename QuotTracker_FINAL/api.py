@@ -16,6 +16,7 @@ import openpyxl
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.middleware.sessions import SessionMiddleware
@@ -89,6 +90,11 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
     lifespan=lifespan,
+)
+app.mount(
+    "/static",
+    StaticFiles(directory=BASE_DIR / "static"),
+    name="static",
 )
 app.add_middleware(
     SessionMiddleware,
@@ -188,11 +194,19 @@ def serve_frontend(request: Request):
 def auth_status(request: Request):
     if not request.session.get("authenticated"):
         return {"authenticated": False}
+    username = request.session.get("username")
+    if not isinstance(username, str) or not username:
+        request.session.clear()
+        return {"authenticated": False}
     token = request.session.get("csrf_token")
     if not token:
         token = auth.new_csrf_token()
         request.session["csrf_token"] = token
-    return {"authenticated": True, "csrf_token": token}
+    return {
+        "authenticated": True,
+        "username": username,
+        "csrf_token": token,
+    }
 
 
 @app.post("/api/auth/login")
@@ -202,9 +216,11 @@ def login(body: LoginBody, request: Request):
 
     request.session.clear()
     request.session["authenticated"] = True
+    request.session["username"] = body.username
     request.session["csrf_token"] = auth.new_csrf_token()
     return {
         "authenticated": True,
+        "username": body.username,
         "csrf_token": request.session["csrf_token"],
     }
 
@@ -228,13 +244,15 @@ def health(request: Request):
 
 
 @app.get("/api/stats", dependencies=[authenticated()])
-def stats():
+def stats(owner: str = Depends(auth.require_authenticated)):
     conn = db.get_db()
     try:
-        requests = db.get_all_requests(conn)
-        tracker = db.get_all_tracker(conn)
+        requests = db.get_all_requests(conn, owner)
+        tracker = db.get_all_tracker(conn, owner)
         month_start = datetime.now().replace(day=1).strftime("%Y-%m-%d")
-        synced = db.count_audit_actions_since(conn, month_start, ("INSERT", "UPDATE"))
+        synced = db.count_audit_actions_since(
+            conn, month_start, ("INSERT", "UPDATE"), owner
+        )
     finally:
         conn.close()
 
@@ -253,7 +271,10 @@ def stats():
 
 
 @app.get("/api/activity", dependencies=[authenticated()])
-def activity(month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$")):
+def activity(
+    month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+    owner: str = Depends(auth.require_authenticated),
+):
     today = date.today()
     if month is None:
         year, month_number = today.year, today.month
@@ -280,11 +301,13 @@ def activity(month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$")):
             conn,
             f"{first_day.isoformat()}T00:00:00",
             f"{next_month.isoformat()}T00:00:00",
+            owner,
         )
         events = db.get_activity_events(
             conn,
             f"{first_day.isoformat()}T00:00:00",
             f"{next_month.isoformat()}T00:00:00",
+            owner,
         )
     finally:
         conn.close()
@@ -417,11 +440,11 @@ def activity(month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$")):
 
 
 @app.get("/api/attention", dependencies=[authenticated()])
-def attention():
+def attention(owner: str = Depends(auth.require_authenticated)):
     conn = db.get_db()
     try:
-        requests = db.get_all_requests(conn)
-        tracker = db.get_all_tracker(conn)
+        requests = db.get_all_requests(conn, owner)
+        tracker = db.get_all_tracker(conn, owner)
     finally:
         conn.close()
 
@@ -447,12 +470,13 @@ def requests_list(
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0, le=1_000_000),
     search: str = Query(default="", max_length=200),
+    owner: str = Depends(auth.require_authenticated),
 ):
     conn = db.get_db()
     try:
-        tracker = db.get_all_tracker(conn)
-        requests = db.get_all_requests(conn)
-        logs = db.get_audit_log(conn, limit=5000)
+        tracker = db.get_all_tracker(conn, owner)
+        requests = db.get_all_requests(conn, owner)
+        logs = db.get_audit_log(conn, limit=5000, owner=owner)
     finally:
         conn.close()
 
@@ -514,13 +538,17 @@ def requests_list(
     "/api/request-status",
     dependencies=[authenticated(), csrf_protected()],
 )
-def update_request_status(body: RequestStatusUpdate):
+def update_request_status(
+    body: RequestStatusUpdate,
+    owner: str = Depends(auth.require_authenticated),
+):
     conn = db.get_db()
     try:
-        if not db.get_tracker_row(conn, body.request_no):
+        if not db.get_tracker_row(conn, body.request_no, owner):
             raise HTTPException(status_code=404, detail="Tracker record not found.")
         db.update_tracker_row(
-            conn, body.request_no, {"Status": body.status}, source="manual"
+            conn, body.request_no, {"Status": body.status}, source="manual",
+            owner=owner,
         )
         conn.commit()
         return {"request_no": body.request_no, "status": body.status}
@@ -535,7 +563,10 @@ def update_request_status(body: RequestStatusUpdate):
     "/api/request",
     dependencies=[authenticated(), csrf_protected()],
 )
-def update_request_details(body: RequestDetailsUpdate):
+def update_request_details(
+    body: RequestDetailsUpdate,
+    owner: str = Depends(auth.require_authenticated),
+):
     updates = body.model_dump(exclude={"request_no"}, exclude_unset=True)
     if not updates:
         raise HTTPException(
@@ -553,11 +584,13 @@ def update_request_details(body: RequestDetailsUpdate):
 
     conn = db.get_db()
     try:
-        if not db.get_tracker_row(conn, body.request_no):
+        if not db.get_tracker_row(conn, body.request_no, owner):
             raise HTTPException(status_code=404, detail="Tracker record not found.")
-        db.update_tracker_row(conn, body.request_no, updates, source="manual")
+        db.update_tracker_row(
+            conn, body.request_no, updates, source="manual", owner=owner
+        )
         conn.commit()
-        row = db.get_tracker_row(conn, body.request_no)
+        row = db.get_tracker_row(conn, body.request_no, owner)
         return {
             "request_no": body.request_no,
             "vendor": row["brand"],
@@ -592,11 +625,14 @@ def _display_source(source: str) -> str:
 
 
 @app.get("/api/requests/{request_no}", dependencies=[authenticated()])
-def request_detail(request_no: str):
+def request_detail(
+    request_no: str,
+    owner: str = Depends(auth.require_authenticated),
+):
     conn = db.get_db()
     try:
-        row = db.get_tracker_row(conn, request_no)
-        logs = db.get_audit_log(conn, request_no=request_no)
+        row = db.get_tracker_row(conn, request_no, owner)
+        logs = db.get_audit_log(conn, request_no=request_no, owner=owner)
     finally:
         conn.close()
     if not row:
@@ -608,7 +644,10 @@ def request_detail(request_no: str):
     "/api/upload",
     dependencies=[authenticated(), csrf_protected()],
 )
-async def upload_file(file: UploadFile = File(...)):
+async def upload_file(
+    file: UploadFile = File(...),
+    owner: str = Depends(auth.require_authenticated),
+):
     filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1][:200]
     suffix = Path(filename).suffix.lower()
     if suffix not in ALLOWED_UPLOAD_TYPES:
@@ -698,18 +737,20 @@ async def upload_file(file: UploadFile = File(...)):
                 item.setdefault("brand", extracted.get("brand"))
             conn = db.get_db()
             try:
-                if db.get_tracker_row(conn, request_no):
+                if db.get_tracker_row(conn, request_no, owner):
                     raise HTTPException(
                         status_code=409,
                         detail="A tracker record with this quotation/PO already exists.",
                     )
-                db.upsert_request(conn, request_row, source="pdf")
-                if not db.insert_tracker_row(conn, tracker_row, source="pdf"):
+                db.upsert_request(conn, request_row, source="pdf", owner=owner)
+                if not db.insert_tracker_row(
+                    conn, tracker_row, source="pdf", owner=owner
+                ):
                     raise HTTPException(
                         status_code=409, detail="The record already exists."
                     )
                 db.insert_quote_items(
-                    conn, request_no, quote_items, source="pdf"
+                    conn, request_no, quote_items, source="pdf", owner=owner
                 )
                 conn.commit()
             except Exception:
@@ -725,7 +766,7 @@ async def upload_file(file: UploadFile = File(...)):
             }
 
         try:
-            result = run_sync(temp_path)
+            result = run_sync(temp_path, owner=owner)
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
@@ -745,12 +786,15 @@ async def upload_file(file: UploadFile = File(...)):
 
 
 @app.get("/api/search", dependencies=[authenticated()])
-def ai_search(q: str = Query(min_length=1, max_length=500)):
+def ai_search(
+    q: str = Query(min_length=1, max_length=500),
+    owner: str = Depends(auth.require_authenticated),
+):
     if not q.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
     conn = db.get_db()
     try:
-        records = db.get_all_tracker(conn)
+        records = db.get_all_tracker(conn, owner)
     finally:
         conn.close()
     if len(records) > 100:
@@ -770,11 +814,11 @@ def ai_search(q: str = Query(min_length=1, max_length=500)):
 
 
 @app.get("/api/export", dependencies=[authenticated()])
-def export():
+def export(owner: str = Depends(auth.require_authenticated)):
     conn = db.get_db()
     try:
-        rows = db.get_all_tracker(conn)
-        items_by_request = db.get_quote_items_by_request(conn)
+        rows = db.get_all_tracker(conn, owner)
+        items_by_request = db.get_quote_items_by_request(conn, owner)
     finally:
         conn.close()
 
